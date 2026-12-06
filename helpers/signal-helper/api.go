@@ -156,6 +156,7 @@ func serveAPI(app *App, ln net.Listener) error {
 			"keyboard":  app.keyboard.Status(),
 			"cs2":       app.cs2.Status(),
 			"teamspeak": app.teamspeak.Status(),
+			"gameKeys":  app.gameKeys.Status(),
 		})
 	})
 	mux.HandleFunc("/api/mic", func(w http.ResponseWriter, r *http.Request) {

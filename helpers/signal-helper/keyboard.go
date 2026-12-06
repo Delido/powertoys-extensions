@@ -76,6 +76,14 @@ func (k *Keyboard) Stop() {
 	}
 }
 
+// GameRunning reports a game from a fresh Power Plan report, independent of the keyboard setting.
+func (k *Keyboard) GameRunning() (bool, string) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	fresh := k.st.ReportedAt != nil && time.Since(*k.st.ReportedAt) < gameLease
+	return k.st.GameActive && fresh, k.st.Game
+}
+
 func (k *Keyboard) desired() bool {
 	k.mu.Lock()
 	defer k.mu.Unlock()

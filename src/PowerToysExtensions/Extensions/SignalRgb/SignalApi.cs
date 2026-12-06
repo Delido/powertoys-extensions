@@ -18,11 +18,12 @@ public sealed class SignalSettings : SettingsBase
     private readonly ToggleSetting _micWin = new("micWindowsToHardware", "Windows mute also mutes the headset", "Mutes at device level, which apps with raw capture can't bypass", true);
     private readonly ToggleSetting _ts = new("teamspeak", "Headset mute also mutes TeamSpeak", "Needs TeamSpeak 5/6 with Remote Apps; set it up once in “Headset & Companion”", true);
     private readonly ToggleSetting _tsFollow = new("teamspeakFollow", "TeamSpeak mute also mutes headset and Windows", "Muting in TeamSpeak itself mutes the Windows microphone and the headset too", true);
-    private readonly ToggleSetting _battery = new("batteryAlert", "Play a sound when the headset battery is low", "Checked every minute, confirmed by re-reads before alerting", true);
+    private readonly ToggleSetting _battery = new("batteryAlert", "Play a sound when the headset battery is low", "Checked every minute while the headset plays sound (so it can still switch itself off), confirmed by re-reads before alerting", true);
     private readonly ToggleSetting _batteryNotify = new("batteryNotify", "Also show a Windows notification for low battery", string.Empty, true);
     private readonly TextSetting _threshold = new("batteryThreshold", "Battery alert below (%)", "Alert when the battery is at or below this level", "20");
     private readonly TextSetting _reAlert = new("batteryReAlert", "Repeat alert every (min)", "0 = only once until the headset is charged", "30");
     private readonly ToggleSetting _gameMode = new("gameMode", "Keyboard hardware game mode while a game runs", "Games are detected by the Power Plan extension", true);
+    private readonly TextSetting _blockHotkeys = new("blockHotkeys", "Block while gaming", "Key combinations swallowed while a game runs, comma-separated (default: Raycast Dictation). Empty = off", "Ctrl+Shift+D");
     private readonly ToggleSetting _cs2 = new("cs2", "Counter-Strike 2 Game State Integration", "Receiver on port 3000 and HTTPS bridge on 3443 for the CS2 Reactive effect, only while cs2.exe runs", true);
 
     public SignalSettings()
@@ -40,6 +41,7 @@ public sealed class SignalSettings : SettingsBase
         Settings.Add(_threshold);
         Settings.Add(_reAlert);
         Settings.Add(_gameMode);
+        Settings.Add(_blockHotkeys);
         Settings.Add(_cs2);
         Load();
     }
@@ -66,7 +68,11 @@ public sealed class SignalSettings : SettingsBase
                 pollSeconds = 60,
                 soundPath = Paths.Asset(Path.Combine("signalrgb", "battery_low.wav")),
             },
-            gameMode = new { enabled = _gameMode.Value },
+            gameMode = new
+            {
+                enabled = _gameMode.Value,
+                blockHotkeys = (_blockHotkeys.Value ?? string.Empty).Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries),
+            },
             cs2 = new { enabled = _cs2.Value, port = 3000, httpsPort = 3443, token = "signalcompanion" },
             audio = new { rotation = Array.Empty<string>() },
             teamspeak = new { enabled = _ts.Value, followTeamSpeak = _tsFollow.Value },

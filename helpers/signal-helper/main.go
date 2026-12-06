@@ -61,7 +61,8 @@ type Config struct {
 		SoundPath      string  `json:"soundPath"`
 	} `json:"battery"`
 	GameMode struct {
-		Enabled bool `json:"enabled"`
+		Enabled      bool     `json:"enabled"`
+		BlockHotkeys []string `json:"blockHotkeys"` // swallowed while a game runs, e.g. "Ctrl+Shift+D"
 	} `json:"gameMode"`
 	CS2 struct {
 		Enabled   bool   `json:"enabled"`
@@ -83,7 +84,7 @@ func defaultConfig() Config {
 	c.Mic.Enabled, c.Mic.HardwareToWindows, c.Mic.WindowsToHardware = true, true, true
 	c.Battery.Enabled, c.Battery.Threshold, c.Battery.ReAlertMinutes = true, 20, 30
 	c.Battery.ConfirmSamples, c.Battery.PollSeconds = 2, 60
-	c.GameMode.Enabled = true
+	c.GameMode.Enabled, c.GameMode.BlockHotkeys = true, []string{"Ctrl+Shift+D"}
 	c.CS2.Enabled, c.CS2.Port, c.CS2.HTTPSPort, c.CS2.Token = true, 3000, 3443, "signalcompanion"
 	c.TeamSpeak.Enabled, c.TeamSpeak.FollowTeamSpeak = true, true
 	return c
@@ -103,6 +104,7 @@ type App struct {
 	keyboard  *Keyboard
 	cs2       *CS2
 	teamspeak *TeamSpeak
+	gameKeys  *GameKeys
 }
 
 func (a *App) Config() Config {
@@ -216,11 +218,13 @@ func main() {
 	app.keyboard = newKeyboard(app)
 	app.cs2 = newCS2(app)
 	app.teamspeak = newTeamSpeak(app)
+	app.gameKeys = newGameKeys(app)
 
 	app.headset.Start()
 	app.keyboard.Start()
 	app.cs2.Apply()
 	app.teamspeak.Start()
+	app.gameKeys.Start()
 
 	go func() {
 		for range time.Tick(3 * time.Second) {

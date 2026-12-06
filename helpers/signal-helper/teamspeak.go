@@ -345,7 +345,11 @@ func (t *TeamSpeak) onConnectStatus(raw json.RawMessage) {
 		ConnectionID any `json:"connectionId"`
 		Status       int `json:"status"`
 	}
-	if json.Unmarshal(raw, &p) != nil || p.Status != 0 {
+	if json.Unmarshal(raw, &p) != nil {
+		return
+	}
+	logf("teamspeak: server connection %v status %d", p.ConnectionID, p.Status)
+	if p.Status != 0 {
 		return
 	}
 	t.mu.Lock()
