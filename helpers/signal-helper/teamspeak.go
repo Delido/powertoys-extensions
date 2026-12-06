@@ -53,6 +53,9 @@ type TeamSpeak struct {
 	conn    *websocket.Conn
 	pending *bool // desired state of a press still waiting for TeamSpeak's event
 	seen    map[string]bool
+	// wanted is a mute state requested while TeamSpeak's own state was unknown; it is applied as soon
+	// as the state is known again (after a reconnect or when a server connection comes up)
+	wanted *bool
 }
 
 func newTeamSpeak(app *App) *TeamSpeak {
@@ -208,6 +211,12 @@ func (t *TeamSpeak) session() error {
 			t.onAuth(msg.Payload)
 		case "clientSelfPropertyUpdated":
 			t.onSelfProperty(msg.Payload)
+		case "proto.ServerEvent":
+			// a server connection that comes up later: TeamSpeak does not answer a second "auth"
+			// on the same socket, so its initial state has to be taken from this event
+			t.onServerEvent(msg.Payload)
+		case "clientPropertiesUpdated":
+			t.onClientProperties(msg.Payload)
 		case "talkStatusChanged", "proto.ClientEvent":
 			// noisy, not needed
 		default:
@@ -220,8 +229,8 @@ func (t *TeamSpeak) session() error {
 			}
 			// Connections opened or closed later: the simplest way to stay correct is to
 			// re-authenticate, which sends the full state again.
-			if msg.Type == "connectStatusChanged" || msg.Type == "serverPropertiesUpdated" {
-				_ = conn.Write(ctx, websocket.MessageText, auth)
+			if msg.Type == "connectStatusChanged" {
+				t.onConnectStatus(msg.Payload)
 			}
 		}
 	}
@@ -271,6 +280,97 @@ func (t *TeamSpeak) onAuth(raw json.RawMessage) {
 	t.conns, t.current = conns, sprintf("%v", p.CurrentConnectionID)
 	t.mu.Unlock()
 	t.setState("connected", "")
+	t.applyWanted()
+}
+
+// onServerEvent takes the own client and its mute state from "initServer" (a server connection is up).
+func (t *TeamSpeak) onServerEvent(raw json.RawMessage) {
+	var p struct {
+		ConnectionID any `json:"connectionId"`
+		InitServer   *struct {
+			ClientID         any `json:"clientId"`
+			ClientProperties struct {
+				InputMuted *bool  `json:"inputMuted"`
+				Nickname   string `json:"nickname"`
+			} `json:"clientProperties"`
+		} `json:"initServer"`
+	}
+	if json.Unmarshal(raw, &p) != nil || p.InitServer == nil {
+		return
+	}
+	id := sprintf("%v", p.ConnectionID)
+	t.mu.Lock()
+	t.conns[id] = &tsConnection{
+		clientID: sprintf("%v", p.InitServer.ClientID),
+		muted:    p.InitServer.ClientProperties.InputMuted,
+		nickname: p.InitServer.ClientProperties.Nickname,
+	}
+	if t.conns[t.current] == nil || t.conns[t.current].muted == nil {
+		t.current = id
+	}
+	t.mu.Unlock()
+	if p.InitServer.ClientProperties.InputMuted != nil {
+		logf("teamspeak: joined a server (connection %s), microphone %s", id, muteWord(*p.InitServer.ClientProperties.InputMuted))
+	}
+	t.applyWanted()
+}
+
+// onClientProperties keeps the own mute state current from full property updates of the own client.
+func (t *TeamSpeak) onClientProperties(raw json.RawMessage) {
+	var p struct {
+		ClientID     any `json:"clientId"`
+		ConnectionID any `json:"connectionId"`
+		Properties   struct {
+			InputMuted *bool `json:"inputMuted"`
+		} `json:"properties"`
+	}
+	if json.Unmarshal(raw, &p) != nil || p.Properties.InputMuted == nil {
+		return
+	}
+	t.mu.Lock()
+	c := t.conns[sprintf("%v", p.ConnectionID)]
+	own := c != nil && c.clientID == sprintf("%v", p.ClientID)
+	if own && c.muted == nil {
+		c.muted = p.Properties.InputMuted
+	}
+	t.mu.Unlock()
+	if own {
+		t.applyWanted()
+	}
+}
+
+// onConnectStatus forgets a server connection that was closed (status 0 = disconnected).
+func (t *TeamSpeak) onConnectStatus(raw json.RawMessage) {
+	var p struct {
+		ConnectionID any `json:"connectionId"`
+		Status       int `json:"status"`
+	}
+	if json.Unmarshal(raw, &p) != nil || p.Status != 0 {
+		return
+	}
+	t.mu.Lock()
+	delete(t.conns, sprintf("%v", p.ConnectionID))
+	t.mu.Unlock()
+}
+
+// applyWanted brings TeamSpeak to a mute state that was requested while its state was unknown.
+func (t *TeamSpeak) applyWanted() {
+	t.mu.Lock()
+	wanted := t.wanted
+	t.mu.Unlock()
+	if wanted == nil || t.Status().InputMuted == nil {
+		return
+	}
+	t.mu.Lock()
+	t.wanted = nil
+	t.mu.Unlock()
+	// the headset/Windows state may have changed meanwhile: follow what it is now
+	target := *wanted
+	if info, err := t.app.audio.Mic(); err == nil {
+		target = info.Muted
+	}
+	logf("teamspeak: state known again, applying %s", muteWord(target))
+	t.SetMuted(target)
 }
 
 func (t *TeamSpeak) onSelfProperty(raw json.RawMessage) {
@@ -327,10 +427,27 @@ func (t *TeamSpeak) SetMuted(muted bool) {
 		return
 	}
 	st := t.Status()
-	if st.State != "connected" || st.InputMuted == nil || *st.InputMuted == muted {
+	switch {
+	case st.State != "connected":
+		logf("teamspeak: not muted (%s), TeamSpeak is %s", muteWord(muted), st.State)
+		return
+	case st.InputMuted == nil:
+		// TeamSpeak's mute state is unknown (e.g. it joined a server after we connected and the
+		// event got lost): reconnect – the first "auth" answer contains the full state – and apply then
+		logf("teamspeak: mute state unknown, reconnecting to apply %s", muteWord(muted))
+		t.mu.Lock()
+		t.wanted = boolPtr(muted)
+		conn := t.conn
+		t.mu.Unlock()
+		if conn != nil {
+			_ = conn.Close(websocket.StatusNormalClosure, "refresh state")
+		}
+		return
+	case *st.InputMuted == muted:
 		return
 	}
 	if st.KeyBound != nil && !*st.KeyBound {
+		logf("teamspeak: not pressing the key, it did not toggle TeamSpeak's mute last time (%s) – run Test in the TeamSpeak setup", st.KeyProblem)
 		return // misbound key: pressing it would only flip TeamSpeak back and forth; fix via the setup's Test
 	}
 	// The headset button and the Windows mute both trigger this; pressExpecting refuses a

@@ -58,6 +58,12 @@ type Headset struct {
 	st    HeadsetStatus
 	cmdMu sync.Mutex // one command-channel roundtrip at a time
 	below bool
+
+	// Sound on the headset's own Windows endpoints, sampled by activityLoop.
+	lastAudio  time.Time
+	audioFound bool
+	silent     bool // battery read went unanswered: headset off or asleep
+	silentAt   time.Time
 }
 
 func newHeadset(app *App) *Headset {
@@ -75,7 +81,38 @@ func (h *Headset) Status() HeadsetStatus {
 func (h *Headset) Start() {
 	go h.eventLoop()
 	go h.windowsLoop()
+	go h.activityLoop()
 	go h.batteryLoop()
+}
+
+// headsetAudioMatch picks the headset's playback and microphone endpoints by name.
+const headsetAudioMatch = "virtuoso"
+
+// activityLoop remembers when sound last went to or came from the headset.
+func (h *Headset) activityLoop() {
+	for {
+		playing, found := h.app.audio.DevicePlaying(headsetAudioMatch)
+		h.mu.Lock()
+		h.audioFound = found
+		if playing {
+			h.lastAudio = time.Now()
+		}
+		h.mu.Unlock()
+		time.Sleep(3 * time.Second)
+	}
+}
+
+// inUse is true while the headset carried sound in the last few minutes. Every battery
+// read is a radio command that wakes the headset and restarts its auto-off timer, so
+// reads are limited to the time it is in use anyway.
+func (h *Headset) inUse() bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if !h.audioFound {
+		// Endpoints not found by name: poll as before, but try a silent headset only every 15 minutes.
+		return !h.silent || time.Since(h.silentAt) > 15*time.Minute
+	}
+	return time.Since(h.lastAudio) < 3*time.Minute
 }
 
 func boolPtr(b bool) *bool { return &b }
@@ -247,7 +284,7 @@ func (h *Headset) batteryLoop() {
 	time.Sleep(3 * time.Second)
 	for {
 		cfg := h.app.Config()
-		if cfg.Battery.Enabled && hidPresent(headsetVID, headsetPID) {
+		if cfg.Battery.Enabled && hidPresent(headsetVID, headsetPID) && h.inUse() {
 			h.batteryTick(cfg)
 		}
 		wait := cfg.Battery.PollSeconds
@@ -261,11 +298,28 @@ func (h *Headset) batteryLoop() {
 func (h *Headset) batteryTick(cfg Config) {
 	threshold := cfg.Battery.Threshold
 	level := h.ReadBattery()
+	h.mu.Lock()
+	wasSilent := h.silent
+	h.silent = level < 0
+	if level < 0 {
+		h.silentAt = time.Now()
+	}
+	h.mu.Unlock()
+	if level < 0 {
+		// No answer: off or asleep. No retries: they would only wake it up.
+		if !wasSilent {
+			logf("headset: no battery answer (off or asleep), polling waits until it plays sound again")
+		}
+		return
+	}
+	if wasSilent {
+		logf("headset: answering again, battery %d %%", level)
+	}
 	if level > threshold {
 		h.setLow(false)
 		return
 	}
-	// Low or failed: confirm with a few more reads spread over a minute.
+	// Low: confirm with a few more reads spread over a minute.
 	n := max(1, cfg.Battery.ConfirmSamples)
 	spacing := time.Duration(60/float64(n+1)) * time.Second
 	var valid []int

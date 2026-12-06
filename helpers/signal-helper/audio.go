@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"runtime"
+	"strings"
 	"syscall"
 	"unsafe"
 
@@ -261,4 +262,49 @@ func (a *Audio) SetDefaultOutput(id string) (err error) {
 		}
 	})
 	return err
+}
+
+var iidAudioMeter = mustGUID("{C02216F6-8C67-4B5B-9D00-D008E73E0064}")
+
+// DevicePlaying reports whether any active playback or recording endpoint whose name
+// contains `match` (case-insensitive) currently carries sound. found is false when no
+// such endpoint exists. The peak meter only reads the mixer: it opens no stream, so it
+// never keeps a wireless headset awake by itself.
+func (a *Audio) DevicePlaying(match string) (playing, found bool) {
+	match = strings.ToLower(match)
+	a.com.do(func() {
+		enum, e := createInstance(&clsidMMDeviceEnum, &iidMMDeviceEnum)
+		if e != nil {
+			return
+		}
+		defer release(enum)
+		for _, flow := range []uintptr{eRender, eCapture} {
+			var coll uintptr
+			if vcall(enum, 3, flow, deviceStateActive, uintptr(unsafe.Pointer(&coll))) != 0 {
+				continue
+			}
+			var count uint32
+			vcall(coll, 3, uintptr(unsafe.Pointer(&count)))
+			for i := uint32(0); i < count && !playing; i++ {
+				var dev uintptr
+				if vcall(coll, 4, uintptr(i), uintptr(unsafe.Pointer(&dev))) != 0 {
+					continue
+				}
+				if strings.Contains(strings.ToLower(friendlyName(dev)), match) {
+					found = true
+					var meter uintptr
+					if vcall(dev, 3, uintptr(unsafe.Pointer(&iidAudioMeter)), clsctxAll, 0, uintptr(unsafe.Pointer(&meter))) == 0 {
+						var peak float32
+						if vcall(meter, 3, uintptr(unsafe.Pointer(&peak))) == 0 && peak > 0.0001 {
+							playing = true
+						}
+						release(meter)
+					}
+				}
+				release(dev)
+			}
+			release(coll)
+		}
+	})
+	return playing, found
 }
